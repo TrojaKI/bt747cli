@@ -8,12 +8,12 @@ Commands
 
 Examples
 --------
-  bt747cli download --port /dev/ttyUSB0 --output raw.bin
+  bt747cli download --port /dev/ttyACM0 --output raw.bin
   bt747cli export --input raw.bin --output track.gpx
   bt747cli export --input raw.bin --output track.gpx --from 2024-01-01 --to 2024-01-31
   bt747cli export --input raw.bin --output track.gpx --split-days
-  bt747cli run --port /dev/ttyUSB0 --output track.gpx --from 2024-06-01
-  bt747cli run --port /dev/ttyUSB0 --output tracks/ --split-days
+  bt747cli run --port /dev/ttyACM0 --output track.gpx --from 2024-06-01
+  bt747cli run --port /dev/ttyACM0 --output tracks/ --split-days
 """
 
 from __future__ import annotations
@@ -27,10 +27,11 @@ from pathlib import Path
 import click
 
 from .connection import DEFAULT_BAUD, DEFAULT_PORT, SerialConnection
+from .errors import Bt747Error
 from .filter import filter_by_time
 from .gpx import records_to_gpx
 from .parser import GPSRecord, parse_log
-from .protocol import DOWNLOAD_TIMEOUT, download_log
+from .protocol import download_log
 
 
 # ---------------------------------------------------------------------------
@@ -102,8 +103,6 @@ def _gpx_path_for_day(output: str, day: str) -> Path:
     p = Path(output)
     if p.suffix.lower() == ".gpx":
         return p.parent / f"{p.stem}_{day}.gpx"
-    # Treat as directory
-    p.mkdir(parents=True, exist_ok=True)
     return p / f"{day}.gpx"
 
 
@@ -140,6 +139,32 @@ def _do_export(
         click.echo(f"Wrote GPX → {output}")
 
 
+def _prepare_output(output: str, split_days: bool = False) -> None:
+    """Validate the output path and create its directory.
+
+    Called before a download, so a bad path cannot discard the downloaded data.
+    """
+    path = Path(output)
+    is_directory_target = split_days and path.suffix.lower() != ".gpx"
+    if not split_days and path.is_dir():
+        raise click.ClickException(f"Output '{output}' is a directory (use --split-days?).")
+    directory = path if is_directory_target else path.parent
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        raise click.ClickException(f"Cannot create directory '{directory}': {exc}") from exc
+
+
+def _download(port: str, baud: int, timeout: float | None) -> bytes:
+    """Download the log, turning an incomplete download into a CLI error."""
+    try:
+        with SerialConnection(port=port, baud=baud) as conn:
+            return download_log(conn, progress_callback=_progress_echo, timeout=timeout)
+    except Bt747Error as exc:
+        click.echo(err=True)  # newline after progress
+        raise click.ClickException(str(exc)) from exc
+
+
 def _progress_echo(n: int) -> None:
     click.echo(f"\rReceived {n:,} bytes …", nl=False, err=True)
 
@@ -166,13 +191,13 @@ def main(ctx: click.Context, verbose: bool) -> None:
 @click.option("--port", "-p", default=DEFAULT_PORT, show_default=True, help="Serial port device.")
 @click.option("--baud", "-b", default=DEFAULT_BAUD, show_default=True, help="Baud rate.")
 @click.option("--output", "-o", required=True, type=click.Path(dir_okay=False), help="Output .bin file.")
-@click.option("--timeout", default=DOWNLOAD_TIMEOUT, show_default=True, help="Timeout for the log data transfer in seconds.")
+@click.option("--timeout", type=float, default=None, help="Overall limit for the log data transfer in seconds (default: unlimited).")
 @click.pass_context
-def cmd_download(ctx, port: str, baud: int, output: str, timeout: float) -> None:
+def cmd_download(ctx, port: str, baud: int, output: str, timeout: float | None) -> None:
     """Download raw flash-log from the GPS device."""
+    _prepare_output(output)
     click.echo(f"Connecting to {port} at {baud} baud …")
-    with SerialConnection(port=port, baud=baud) as conn:
-        raw = download_log(conn, progress_callback=_progress_echo, timeout=timeout)
+    raw = _download(port, baud, timeout)
 
     if not raw:
         click.echo("ERROR: No data received from device.", err=True)
@@ -205,6 +230,7 @@ def cmd_export(ctx, input_file: str, output: str, date_from, date_to, split_days
       --output track.gpx      → track_2024-06-01.gpx, track_2024-06-02.gpx, …
       --output /tmp/tracks/   → /tmp/tracks/2024-06-01.gpx, …
     """
+    _prepare_output(output, split_days)
     raw = Path(input_file).read_bytes()
     click.echo(f"Parsing {len(raw):,} bytes from {input_file} …")
 
@@ -226,14 +252,16 @@ def cmd_export(ctx, input_file: str, output: str, date_from, date_to, split_days
 @click.option("--from", "date_from", default=None, callback=_parse_date, expose_value=True, is_eager=True, help="Start date/time filter (UTC).")
 @click.option("--to", "date_to", default=None, callback=_parse_date_end, expose_value=True, is_eager=True, help="End date/time filter (UTC).")
 @click.option("--split-days", is_flag=True, default=False, help="Write one GPX file per day.")
-@click.option("--timeout", default=DOWNLOAD_TIMEOUT, show_default=True, help="Timeout for the log data transfer in seconds.")
+@click.option("--timeout", type=float, default=None, help="Overall limit for the log data transfer in seconds (default: unlimited).")
 @click.option("--track-name", default="bt747cli track", show_default=True, help="Track name in GPX.")
 @click.pass_context
-def cmd_run(ctx, port: str, baud: int, output: str, save_bin, date_from, date_to, split_days: bool, timeout: float, track_name: str) -> None:
+def cmd_run(ctx, port: str, baud: int, output: str, save_bin, date_from, date_to, split_days: bool, timeout: float | None, track_name: str) -> None:
     """Download log from device and export directly to GPX."""
+    _prepare_output(output, split_days)
+    if save_bin:
+        _prepare_output(save_bin)
     click.echo(f"Connecting to {port} at {baud} baud …")
-    with SerialConnection(port=port, baud=baud) as conn:
-        raw = download_log(conn, progress_callback=_progress_echo, timeout=timeout)
+    raw = _download(port, baud, timeout)
 
     click.echo()  # newline after progress
 

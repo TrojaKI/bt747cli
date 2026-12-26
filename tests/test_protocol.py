@@ -1,8 +1,11 @@
 """Tests for protocol.py: PMTK sentence verification and chunk parsing."""
 
+from collections import Counter
 from unittest.mock import MagicMock, patch
-import time
 
+import pytest
+
+from bt747cli.errors import DownloadError
 from bt747cli.protocol import (
     REC_METHOD_OVERLAP,
     REC_METHOD_STOP,
@@ -174,21 +177,64 @@ class TestComputeEndAddr:
 class TestDownloadLog:
     """End-to-end download_log flow against a scripted mock device."""
 
-    def _device_lines(self, write_ptr: int, rec_method: int, chunk_hex: str) -> list[str]:
-        return [
-            _sentence("PMTK001,0,3"),                   # wakeup ACK
-            _sentence("PMTK182,3,9,C2201615"),          # flash ID → 4 MiB (1 << 0x16)
-            _sentence(f"PMTK182,3,7,{write_ptr:08X}"),  # write pointer
-            _sentence(f"PMTK182,3,6,{rec_method}"),     # recording method
-            _make_pmtk182_8(0, chunk_hex),              # first chunk (short read)
-        ]
+    FLASH = bytes(i % 251 for i in range(0x10000))
 
-    def test_short_read_ends_download(self):
-        conn = _make_conn(self._device_lines(0x100, 2, "AABBCCDD"))
-        raw = download_log(conn, timeout=30.0)
-        assert raw == bytes.fromhex("AABBCCDD")
+    @pytest.fixture(autouse=True)
+    def _short_chunk_timeout(self, monkeypatch):
+        monkeypatch.setattr("bt747cli.protocol.CHUNK_TIMEOUT", 0.01)
 
-    def test_expired_timeout_aborts_before_first_chunk(self):
-        conn = _make_conn(self._device_lines(0x100, 2, "AABBCCDD"))
-        raw = download_log(conn, timeout=0.0)
-        assert raw == b""
+    def _device(self, reply):
+        """Mock logger in STOP mode with 64 KiB used; *reply(addr, size, attempt)* → line."""
+        conn = MagicMock()
+        pending: list[str] = []
+        attempts: Counter[int] = Counter()
+        answers = {
+            "PMTK000": "PMTK001,0,3",
+            "PMTK182,2,9": "PMTK182,3,9,C2201615",
+            "PMTK182,2,7": "PMTK182,3,7,00000100",
+            "PMTK182,2,6": "PMTK182,3,6,2",
+        }
+
+        def send(payload: str) -> None:
+            if payload in answers:
+                pending.append(_sentence(answers[payload]))
+                return
+            addr, size = (int(part, 16) for part in payload.split(",")[2:])
+            attempts[addr] += 1
+            line = reply(addr, size, attempts[addr])
+            if line:
+                pending.append(line)
+
+        conn.send_command.side_effect = send
+        conn.read_line.side_effect = lambda: pending.pop(0) if pending else ""
+        return conn
+
+    def _good(self, addr: int, size: int) -> str:
+        return _make_pmtk182_8(addr, self.FLASH[addr:addr + size].hex().upper())
+
+    def test_complete_download(self):
+        conn = self._device(lambda addr, size, attempt: self._good(addr, size))
+        assert download_log(conn) == self.FLASH
+
+    def test_corrupted_chunk_is_retried(self):
+        def reply(addr, size, attempt):
+            line = self._good(addr, size)
+            return line[:-2] + "ZZ" if addr == 0x8000 and attempt == 1 else line
+
+        assert download_log(self._device(reply)) == self.FLASH
+
+    def test_short_reply_continues_after_received_bytes(self):
+        conn = self._device(lambda addr, size, attempt: self._good(addr, min(size, 0x500)))
+        assert download_log(conn) == self.FLASH
+
+    def test_dead_device_raises_instead_of_returning_partial_log(self):
+        conn = self._device(
+            lambda addr, size, attempt: self._good(addr, size) if addr < 0x8000 else None
+        )
+        with pytest.raises(DownloadError, match="0x00008000"):
+            download_log(conn)
+
+    def test_expired_timeout_raises(self):
+        conn = self._device(lambda addr, size, attempt: self._good(addr, size))
+        with pytest.raises(DownloadError, match="timeout"):
+            download_log(conn, timeout=0.0)

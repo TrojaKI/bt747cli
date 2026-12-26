@@ -83,7 +83,10 @@ Options:
 | `--port`, `-p` | `/dev/ttyACM0` | Serial port |
 | `--baud`, `-b` | `115200` | Baud rate |
 | `--output`, `-o` | *(required)* | Output `.bin` file |
-| `--timeout` | `300.0` | Download timeout in seconds |
+| `--timeout` | *(unlimited)* | Overall download limit in seconds |
+
+Failed chunks are retried. If the log cannot be read completely, the command fails and
+leaves an existing output file untouched.
 
 ---
 
