@@ -1,6 +1,6 @@
 # bt747cli
 
-A lightweight Python CLI for MTK-based GPS data loggers (QStarz BT-Q1000, i-Blue 747, Holux M-241, and compatible devices).
+A lightweight Python CLI for MTK-based GPS data loggers (QStarz BT-Q1000, i-Blue 747, and compatible devices).
 
 Replaces the heavyweight Java BT747 application with a focused command-line tool for Linux that:
 - Downloads the raw flash log from the device
@@ -16,7 +16,9 @@ All devices based on the MediaTek (MTK) chipset, including:
 - QStarz BT-Q1000 / BT-Q1000X
 - i-Blue 747 / 757
 - i.Trek Z1
-- Holux GR-241 / M-241
+
+Not supported: Holux GR-241 / M-241 / GR-245. They use a different record layout, and
+their logs are rejected with an error message.
 
 ---
 
@@ -29,7 +31,6 @@ All devices based on the MediaTek (MTK) chipset, including:
 Python dependencies (installed automatically):
 - `pyserial` – serial communication
 - `click` – CLI framework
-- `gpxpy` – GPX generation
 
 ---
 
@@ -83,7 +84,10 @@ Options:
 | `--port`, `-p` | `/dev/ttyACM0` | Serial port |
 | `--baud`, `-b` | `115200` | Baud rate |
 | `--output`, `-o` | *(required)* | Output `.bin` file |
-| `--timeout` | `300.0` | Download timeout in seconds |
+| `--timeout` | *(unlimited)* | Overall download limit in seconds |
+
+Failed chunks are retried. If the log cannot be read completely, the command fails and
+leaves an existing output file untouched.
 
 ---
 
@@ -125,7 +129,11 @@ Options:
 | `--from` | *(none)* | Start datetime, inclusive (UTC) |
 | `--to` | *(none)* | End datetime, inclusive (UTC) |
 | `--split-days` | off | Write one GPX file per UTC day |
-| `--track-name` | `bt747cli track` | Track name in GPX (ignored for `--split-days`, which uses the date) |
+| `--track-name` | `#<number># <start time>` | Track name in GPX |
+
+The output is GPX 1.0 in the layout of the original BT747 application, including course,
+speed (m/s), geoid height and fix type. `<ele>` is the height above mean sea level: the
+height logged by the device minus the geoid separation. Points without a fix are dropped.
 
 Date format: `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS` (always interpreted as UTC).
 
@@ -198,7 +206,7 @@ The resulting `.gpx` files can be opened in QGIS, gpx.studio, OsmAnd, or any oth
 
 ```bash
 source venv/bin/activate
-pip install pytest gpxpy
+pip install pytest
 pytest tests/ -v
 ```
 
@@ -214,7 +222,9 @@ bt747cli/
 ├── protocol.py     # PMTK182 download protocol, flash size detection
 ├── parser.py       # Binary flash-log parser → GPSRecord dataclasses
 ├── filter.py       # Time-range filter
-├── gpx.py          # GPX 1.1 export (gpxpy or built-in XML fallback)
+├── geoid.py        # Geoid separation (ellipsoid height → sea level)
+├── gpx.py          # GPX 1.0 export in BT747 layout
+├── errors.py       # Exception hierarchy
 └── cli.py          # Click-based CLI entry point
 ```
 

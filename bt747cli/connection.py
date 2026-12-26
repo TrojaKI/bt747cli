@@ -8,7 +8,7 @@ import time
 import serial
 
 
-DEFAULT_PORT = "/dev/ttyUSB0"
+DEFAULT_PORT = "/dev/ttyACM0"
 DEFAULT_BAUD = 115200
 # Per-read serial timeout; keeps query deadlines responsive.
 DEFAULT_READ_TIMEOUT = 1.0

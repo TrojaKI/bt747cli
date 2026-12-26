@@ -1,96 +1,89 @@
-"""Tests for gpx.py: GPX export."""
+"""Tests for gpx.py: GPX 1.0 export in BT747 layout."""
 
-from datetime import datetime, timezone
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 
 import pytest
 
-from bt747cli.gpx import records_to_gpx, _to_gpx_builtin
+from bt747cli.gpx import records_to_gpx
 from bt747cli.parser import GPSRecord
 
-
-def _rec(lat, lon, utc=None, height=None, speed=None, hdop=None):
-    rec = GPSRecord()
-    rec.lat = lat
-    rec.lon = lon
-    rec.utc = utc or datetime(2024, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
-    rec.height = height
-    rec.speed = speed
-    rec.hdop = hdop
-    return rec
+NS = {"g": "http://www.topografix.com/GPX/1/0"}
 
 
-@pytest.fixture
-def two_records():
-    return [
-        _rec(48.1, 11.5, datetime(2024, 6, 1, 10, 0, 0, tzinfo=timezone.utc), height=520.0, speed=3.6),
-        _rec(48.2, 11.6, datetime(2024, 6, 1, 10, 5, 0, tzinfo=timezone.utc), height=530.0, speed=7.2),
+def _record(**values) -> GPSRecord:
+    defaults = {
+        "utc": datetime(2026, 1, 2, 3, 4, 5, tzinfo=timezone.utc),
+        "lat": 50.0,
+        "lon": 10.0,
+    }
+    return GPSRecord(**(defaults | values))
+
+
+def _point(record: GPSRecord) -> ET.Element:
+    point = ET.fromstring(records_to_gpx([record])).find(".//g:trkpt", NS)
+    assert point is not None
+    return point
+
+
+def test_output_matches_bt747_layout():
+    # Geoid separation at 50N 10E is a grid point of the table: 48 m.
+    record = _record(
+        height=150.0, speed=3.6, heading=44.828125, valid=0x0004, rcr=1,
+        millisecond=0, number=42,
+    )
+    assert records_to_gpx([record]).split("\r\n") == [
+        '<?xml version="1.0" encoding="UTF-8" standalone="no" ?>',
+        '<gpx xmlns="http://www.topografix.com/GPX/1/0"',
+        '    creator="bt747cli" version="1.0"',
+        '    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"  '
+        'xsi:schemaLocation="http://www.topografix.com/GPX/1/0 '
+        'http://www.topografix.com/GPX/1/0/gpx.xsd">',
+        "<name>GPS-20260102</name><trk>"
+        "<name>#00042# 2026-01-02T03:04:05.000Z</name><trkseg>",
+        '\t<trkpt lat="50.000000" lon="10.000000" >',
+        "\t    <ele>102.0</ele>",
+        "\t    <time>2026-01-02T03:04:05.000Z</time>",
+        "\t    <course>44.82812</course>",
+        "\t    <speed>1.0000</speed>",
+        "\t    <geoidheight>48.0</geoidheight>"
+        "<name>trkpt-2026-01-02T03:04:05.000Z</name>",
+        "\t    <type>T</type>",
+        "\t    <fix>dgps</fix>",
+        "\t</trkpt>",
+        "</trkseg></trk>",
+        "</gpx>",
+        "",
     ]
 
 
-class TestBuiltinGpx:
-    """Test the fallback built-in XML writer."""
-
-    def test_valid_xml(self, two_records):
-        gpx_str = _to_gpx_builtin(two_records, "test track")
-        root = ET.fromstring(gpx_str)  # raises on invalid XML
-        assert root is not None
-
-    def test_trackpoints_count(self, two_records):
-        gpx_str = _to_gpx_builtin(two_records, "test track")
-        root = ET.fromstring(gpx_str)
-        ns = "http://www.topografix.com/GPX/1/1"
-        trkpts = root.findall(f".//{{{ns}}}trkpt")
-        assert len(trkpts) == 2
-
-    def test_coordinates(self, two_records):
-        gpx_str = _to_gpx_builtin(two_records, "test")
-        root = ET.fromstring(gpx_str)
-        ns = "http://www.topografix.com/GPX/1/1"
-        pts = root.findall(f".//{{{ns}}}trkpt")
-        assert float(pts[0].attrib["lat"]) == pytest.approx(48.1)
-        assert float(pts[0].attrib["lon"]) == pytest.approx(11.5)
-
-    def test_elevation(self, two_records):
-        gpx_str = _to_gpx_builtin(two_records, "test")
-        root = ET.fromstring(gpx_str)
-        ns = "http://www.topografix.com/GPX/1/1"
-        ele = root.find(f".//{{{ns}}}trkpt/{{{ns}}}ele")
-        assert ele is not None
-        assert float(ele.text) == pytest.approx(520.0)
-
-    def test_time_format(self, two_records):
-        gpx_str = _to_gpx_builtin(two_records, "test")
-        assert "2024-06-01T10:00:00" in gpx_str
-
-    def test_track_name(self, two_records):
-        gpx_str = _to_gpx_builtin(two_records, "my special track")
-        assert "my special track" in gpx_str
-
-    def test_empty_records(self):
-        gpx_str = _to_gpx_builtin([], "empty")
-        root = ET.fromstring(gpx_str)
-        ns = "http://www.topografix.com/GPX/1/1"
-        trkpts = root.findall(f".//{{{ns}}}trkpt")
-        assert trkpts == []
-
-    def test_records_without_coords_skipped(self):
-        rec = GPSRecord()
-        rec.lat = None
-        rec.lon = None
-        gpx_str = _to_gpx_builtin([rec], "test")
-        root = ET.fromstring(gpx_str)
-        ns = "http://www.topografix.com/GPX/1/1"
-        assert root.findall(f".//{{{ns}}}trkpt") == []
+@pytest.mark.parametrize(("valid", "expected"), [(0x0002, "3d"), (0x0004, "dgps"), (0x0040, None)])
+def test_fix_type(valid, expected):
+    assert _point(_record(valid=valid)).findtext("g:fix", namespaces=NS) == expected
 
 
-class TestRecordsToGpx:
-    """Test the public API which may use gpxpy or fallback."""
+@pytest.mark.parametrize(("rcr", "expected"), [(0x01, "T"), (0x0A, "SB"), (0x0010, "X0010")])
+def test_recording_reason(rcr, expected):
+    assert _point(_record(rcr=rcr)).findtext("g:type", namespaces=NS) == expected
 
-    def test_produces_string(self, two_records):
-        result = records_to_gpx(two_records)
-        assert isinstance(result, str)
 
-    def test_contains_gpx_root(self, two_records):
-        result = records_to_gpx(two_records)
-        assert "gpx" in result.lower()
+def test_missing_fields_are_omitted():
+    tags = [child.tag.split("}")[1] for child in _point(_record())]
+    assert tags == ["time", "geoidheight", "name"]
+
+
+def test_satellites_and_dilution_follow_fix():
+    point = _point(_record(valid=2, nsat_used=4, hdop=1.5, vdop=2.0, pdop=2.5))
+    tags = [child.tag.split("}")[1] for child in point]
+    assert tags[-5:] == ["fix", "sat", "hdop", "vdop", "pdop"]
+    assert point.findtext("g:sat", namespaces=NS) == "4"
+
+
+def test_track_name_is_escaped():
+    root = ET.fromstring(records_to_gpx([_record()], track_name="A & <B>"))
+    assert root.findtext("g:trk/g:name", namespaces=NS) == "A & <B>"
+
+
+def test_empty_and_positionless_records_give_valid_gpx():
+    for records in ([], [GPSRecord()]):
+        assert ET.fromstring(records_to_gpx(records)).find(".//g:trkpt", NS) is None

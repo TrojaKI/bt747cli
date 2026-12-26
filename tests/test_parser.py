@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from bt747cli.errors import UnsupportedLogError
 from bt747cli.parser import (
     HEADER_SIZE,
     SECTOR_SIZE,
@@ -55,12 +56,12 @@ def _pack_record(fmt_reg: int, **values) -> bytes:
     """Build a binary GPS record (without checksum suffix) from field values."""
     defaults = {
         "utc": 1_700_000_000,  # 2023-11-14 (Unix)
-        "valid": 0x0001,
+        "valid": 0x0002,
         "lat": 48.0, "lon": 16.0,
         "height": 250.0, "speed": 3.6, "heading": 90.0,
         "dsta": 0, "dage": 0,
         "pdop": 200, "hdop": 150, "vdop": 100,
-        "nsat": 0x0605,  # 5 used, 6 in-view
+        "nsat": 0x0506,  # 5 used, 6 in view
         "rcr": 1, "millisecond": 0, "distance": 0.0,
     }
     fmts = {
@@ -248,3 +249,48 @@ class TestParseLog:
         records = parse_log(raw)
         assert len(records) == 1
         assert records[0].lat == pytest.approx(51.0)
+
+    def test_wrapped_ring_buffer_is_sorted_chronologically(self):
+        newest = self._make_log(
+            FMT_UTC_LAT_LON, [{"utc": 1_700_000_060, "lat": 2.0, "lon": 2.0}]
+        )
+        oldest = self._make_log(
+            FMT_UTC_LAT_LON, [{"utc": 1_700_000_000, "lat": 1.0, "lon": 1.0}]
+        )
+        records = parse_log(newest + oldest)
+        assert [(r.lat, r.number) for r in records] == [(1.0, 1), (2.0, 2)]
+
+    def test_records_without_fix_are_dropped_but_counted(self):
+        fmt = FMT_UTC_LAT_LON | (1 << 1)
+        raw = self._make_log(fmt, [
+            {"utc": 1_700_000_000, "valid": 0x0001},  # no fix
+            {"utc": 1_700_000_001, "valid": 0x0004},  # DGPS
+            {"utc": 1_700_000_002, "valid": 0x0040},  # estimated: kept
+        ])
+        assert [(r.valid, r.number) for r in parse_log(raw)] == [(0x0004, 2), (0x0040, 3)]
+
+    def test_week_rollover_is_corrected(self):
+        real = 1_704_067_200  # 2024-01-01
+        raw = self._make_log(FMT_UTC_LAT_LON, [{"utc": real - 1024 * 7 * 86400}])
+        assert parse_log(raw)[0].utc == datetime(2024, 1, 1, tzinfo=timezone.utc)
+
+    def test_nsat_high_byte_is_satellites_used(self):
+        raw = self._make_log(FMT_UTC_LAT_LON | (1 << 12), [{"nsat": 0x040B}])
+        record = parse_log(raw)[0]
+        assert (record.nsat_used, record.nsat_inview) == (4, 11)
+
+    @pytest.mark.parametrize("count", [0, 1, 3])
+    @pytest.mark.parametrize("with_nsat", [False, True])
+    def test_satellite_block_is_skipped(self, count, with_nsat):
+        fmt = FMT_UTC_LAT_LON | (1 << 13) | (1 << 16)  # SID + SNR
+        fmt |= (1 << 12) if with_nsat else 0
+        block = b"".join(
+            struct.pack("<BBHH", sat + 1, 1, count, 40) for sat in range(count)
+        ) or bytes(4)
+        record = _pack_record(fmt, lat=48.5) + block
+        raw = _build_sector(fmt, _add_checksum(record) * 2)
+        assert [r.lat for r in parse_log(raw)] == [48.5, 48.5]
+
+    def test_holux_log_is_rejected(self):
+        with pytest.raises(UnsupportedLogError, match="Holux"):
+            parse_log(_build_sector(FMT_UTC_LAT_LON, b"HOLUXGR241LOGGER"))

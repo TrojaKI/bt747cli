@@ -32,16 +32,19 @@ import time
 from collections.abc import Callable
 
 from .connection import SerialConnection
+from .errors import DownloadError
 
 log = logging.getLogger(__name__)
 
 # Download chunk size – matches BT747 default logRequestStep.
 CHUNK_SIZE = 0x800
 
-# Default overall deadline for the whole download.
-DOWNLOAD_TIMEOUT = 300.0
+# Attempts per chunk before the download is given up.
+CHUNK_ATTEMPTS = 3
 # Timeout for single query/response round-trips.
 QUERY_TIMEOUT = 5.0
+# Timeout for one chunk reply (about 4 KiB of hex text).
+CHUNK_TIMEOUT = 5.0
 
 # Recording method when the log is full (reply to $PMTK182,2,6).
 # Verified against BT747 MtkModel.java:492.
@@ -269,10 +272,29 @@ def _request_chunk(conn: SerialConnection, addr: int, size: int, timeout: float)
     return None
 
 
+def _download_chunk(conn: SerialConnection, addr: int, size: int) -> bytes:
+    """Request one chunk, retrying after timeouts, rejects and corrupted replies.
+
+    Raises:
+        DownloadError: No usable reply within CHUNK_ATTEMPTS attempts.
+    """
+    for attempt in range(1, CHUNK_ATTEMPTS + 1):
+        data = _request_chunk(conn, addr, size, timeout=CHUNK_TIMEOUT)
+        if data and len(data) <= size:
+            return data
+        log.warning(
+            "No usable data at addr 0x%08X (attempt %d/%d).", addr, attempt, CHUNK_ATTEMPTS
+        )
+    raise DownloadError(
+        f"Download incomplete: no usable data at address 0x{addr:08X} "
+        f"after {CHUNK_ATTEMPTS} attempts."
+    )
+
+
 def download_log(
     conn: SerialConnection,
     progress_callback: Callable[[int], None] | None = None,
-    timeout: float = DOWNLOAD_TIMEOUT,
+    timeout: float | None = None,
 ) -> bytes:
     """Download the full flash log from the device using PMTK182.
 
@@ -282,10 +304,14 @@ def download_log(
     Args:
         conn: Open SerialConnection.
         progress_callback: Optional callable(bytes_received: int).
-        timeout: Overall deadline for the whole download in seconds.
+        timeout: Optional overall limit in seconds. Unlimited by default: a stalled
+            device is already detected by the bounded retries per chunk.
 
     Returns:
-        Raw binary log data.
+        Complete raw binary log data.
+
+    Raises:
+        DownloadError: The log could not be downloaded completely.
     """
     _wakeup(conn)
 
@@ -295,8 +321,7 @@ def download_log(
 
     write_ptr = _query_log_size(conn)
     if write_ptr is None:
-        log.error("Could not determine log write pointer – aborting.")
-        return b""
+        raise DownloadError("Could not determine the log write pointer.")
 
     rec_method = _query_rec_method(conn)
     end_addr = _compute_end_addr(write_ptr, flash_size, rec_method)
@@ -306,41 +331,23 @@ def download_log(
     )
 
     buf = bytearray()
-    addr = 0
-    chunk_timeout = max(QUERY_TIMEOUT, CHUNK_SIZE / 115200 * 10 * 2 + 2)
-    overall_deadline = time.monotonic() + timeout
+    deadline = None if timeout is None else time.monotonic() + timeout
 
-    while addr < end_addr:
-        if time.monotonic() >= overall_deadline:
-            log.error(
-                "Download timeout (%.0f s) exceeded at addr 0x%08X – aborting.",
-                timeout, addr,
+    while len(buf) < end_addr:
+        addr = len(buf)
+        if deadline is not None and time.monotonic() >= deadline:
+            raise DownloadError(
+                f"Download incomplete: timeout ({timeout:.0f} s) exceeded at "
+                f"{addr:,} of {end_addr:,} bytes."
             )
-            break
-
-        remaining = end_addr - addr
-        chunk = min(CHUNK_SIZE, remaining)
-
         # Never cross a 0x10000-byte boundary within one request
-        until_boundary = ((addr + 0x10000) & ~0xFFFF) - addr
-        if chunk > until_boundary:
-            chunk = until_boundary
+        until_boundary = 0x10000 - addr % 0x10000
+        size = min(CHUNK_SIZE, end_addr - addr, until_boundary)
 
-        data = _request_chunk(conn, addr, chunk, timeout=chunk_timeout)
-        if data is None:
-            log.error("Download failed at addr 0x%08X – aborting.", addr)
-            break
-
-        buf.extend(data)
-        addr += len(data)
-
+        # A short reply is fine: the next request continues right after it.
+        buf.extend(_download_chunk(conn, addr, size))
         if progress_callback:
             progress_callback(len(buf))
-
-        if len(data) < chunk:
-            # Device returned less than requested – treat as end of data
-            log.debug("Short read at 0x%08X (%d < %d) – stopping.", addr, len(data), chunk)
-            break
 
     log.info("Downloaded %d bytes total.", len(buf))
     return bytes(buf)
