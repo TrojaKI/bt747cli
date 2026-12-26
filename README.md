@@ -1,6 +1,6 @@
 # bt747cli
 
-A lightweight Python CLI for MTK-based GPS data loggers (QStarz BT-Q1000, i-Blue 747, Holux M-241, and compatible devices).
+A lightweight Python CLI for MTK-based GPS data loggers (QStarz BT-Q1000, i-Blue 747, and compatible devices).
 
 Replaces the heavyweight Java BT747 application with a focused command-line tool for Linux that:
 - Downloads the raw flash log from the device
@@ -16,7 +16,9 @@ All devices based on the MediaTek (MTK) chipset, including:
 - QStarz BT-Q1000 / BT-Q1000X
 - i-Blue 747 / 757
 - i.Trek Z1
-- Holux GR-241 / M-241
+
+Not supported: Holux GR-241 / M-241 / GR-245. They use a different record layout, and
+their logs are rejected with an error message.
 
 ---
 

@@ -42,8 +42,9 @@ FMT_REG bit indices and field sizes (from BT747Constants.logFmtByteSizes):
   9  PDOP       2 bytes  (uint16, raw integer)
   10 HDOP       2 bytes  (uint16, raw integer)
   11 VDOP       2 bytes  (uint16, raw integer)
-  12 NSAT       2 bytes  (uint16, used/inview packed)
-  13 SID        4 bytes  per satellite (uint8 id + uint8 inuse + uint16 satcnt)
+  12 NSAT       2 bytes  (uint16, high byte = used, low byte = in view)
+  13 SID        4 bytes  per satellite (uint8 id + uint8 inuse + uint16 satcnt);
+                         one empty 4-byte entry when there are no satellites
   14 ELEVATION  2 bytes  per satellite (int16)
   15 AZIMUTH    2 bytes  per satellite (uint16)
   16 SNR        2 bytes  per satellite (uint16)
@@ -57,15 +58,29 @@ from __future__ import annotations
 import logging
 import struct
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+
+from .errors import UnsupportedLogError
 
 log = logging.getLogger(__name__)
 
 SECTOR_SIZE = 0x10000       # 65536 bytes per flash sector
 HEADER_SIZE = 0x200         # 512 bytes: sector header + padding before data
 
+# Older firmware reports dates 1024 weeks too early (GPS week rollover).
+# Same threshold as BT747LogConvert.java: 2009-01-01.
+ROLLOVER_THRESHOLD = 1_230_768_000
+ROLLOVER_SECONDS = 1024 * 7 * 24 * 3600
+
+VALID_NO_FIX = 0x0001
+MAX_SATELLITES = 32
+SID_BIT = 13
+
+# Marker written by Holux GR-241/M-241/GR-245, which use another record layout.
+HOLUX_MARKER = b"HOLUXGR24"
+
 # Field definitions: (bit_index, name, struct_format, byte_size)
-# Satellite fields (bits 13-16) have variable count and are handled separately.
+# SID stands for the whole satellite block (bits 13-16) with its minimum size.
 _FIXED_FIELDS: list[tuple[int, str, str, int]] = [
     (0,  "utc",         "<I", 4),
     (1,  "valid",       "<H", 2),
@@ -80,7 +95,7 @@ _FIXED_FIELDS: list[tuple[int, str, str, int]] = [
     (10, "hdop",        "<H", 2),
     (11, "vdop",        "<H", 2),
     (12, "nsat",        "<H", 2),
-    # bits 13-16: satellite blocks – variable per-sat data, handled below
+    (SID_BIT, "sid",    "",   4),
     (17, "rcr",         "<H", 2),
     (18, "millisecond", "<H", 2),
     (19, "distance",    "<d", 8),
@@ -109,10 +124,15 @@ class GPSRecord:
     rcr: int | None = None
     millisecond: int | None = None
     distance: float | None = None
+    number: int | None = None         # 1-based position in the chronological log
 
     @property
     def is_valid(self) -> bool:
         return self.lat is not None and self.lon is not None and self.utc is not None
+
+    @property
+    def has_fix(self) -> bool:
+        return self.valid != VALID_NO_FIX
 
 
 def _min_record_size(fmt_reg: int) -> int:
@@ -121,9 +141,21 @@ def _min_record_size(fmt_reg: int) -> int:
     for bit, _name, _fmt, nbytes in _FIXED_FIELDS:
         if fmt_reg & (1 << bit):
             size += nbytes
-    # Satellite fields: each requires nsat * bytes_per_sat, but nsat is 0
-    # at minimum so they don't add to the minimum size here.
     return size
+
+
+def _satellite_block_size(data: bytes, offset: int, fmt_reg: int) -> int | None:
+    """Return the size of the satellite block at *offset*, or None when corrupt.
+
+    The satellite count is stored in the block itself, independent of NSAT.
+    """
+    if offset + 4 > len(data):
+        return None
+    count = struct.unpack_from("<H", data, offset + 2)[0]
+    if count > MAX_SATELLITES:
+        return None
+    per_satellite = sum(size for bit, size in _SAT_BYTES_PER.items() if fmt_reg & (1 << bit))
+    return max(4, count * per_satellite)
 
 
 def _is_special_record(data: bytes, offset: int) -> bool:
@@ -166,11 +198,18 @@ def _parse_one_record(
 
     rec = GPSRecord()
     pos = offset
-    nsat = 0  # satellite count, needed to skip per-sat fields
     checksum = 0
 
     for bit, name, fmt, nbytes in _FIXED_FIELDS:
         if not (fmt_reg & (1 << bit)):
+            continue
+        if bit == SID_BIT:
+            block_size = _satellite_block_size(data, pos, fmt_reg)
+            if block_size is None:
+                return None
+            for b in data[pos: pos + block_size]:
+                checksum ^= b
+            pos += block_size
             continue
         if pos + nbytes > len(data):
             return None
@@ -183,6 +222,8 @@ def _parse_one_record(
         if name == "utc":
             if value & 0x80000000:
                 return None  # invalid timestamp (sign bit set)
+            if value < ROLLOVER_THRESHOLD:
+                value += ROLLOVER_SECONDS
             rec.utc = datetime.fromtimestamp(value, tz=timezone.utc)
         elif name == "lat":
             if not -90.0 <= value <= 90.0:
@@ -210,9 +251,8 @@ def _parse_one_record(
         elif name == "pdop":
             rec.pdop = value / 100.0
         elif name == "nsat":
-            rec.nsat_used = value & 0xFF
-            rec.nsat_inview = (value >> 8) & 0xFF
-            nsat = rec.nsat_used
+            rec.nsat_used = (value >> 8) & 0xFF
+            rec.nsat_inview = value & 0xFF
         elif name == "valid":
             rec.valid = value
         elif name == "rcr":
@@ -221,15 +261,6 @@ def _parse_one_record(
             rec.millisecond = value
         elif name == "distance":
             rec.distance = value
-
-        # Insert satellite per-field data right after NSAT (bit 12)
-        if bit == 12:
-            for sat_bit, bytes_per_sat in _SAT_BYTES_PER.items():
-                if fmt_reg & (1 << sat_bit):
-                    sat_bytes = nsat * bytes_per_sat
-                    for b in data[pos: pos + sat_bytes]:
-                        checksum ^= b
-                    pos += sat_bytes
 
     # Verify the record terminator: 0x2A ('*') followed by XOR checksum byte
     if pos + 2 > len(data):
@@ -247,7 +278,6 @@ def _parse_one_record(
 
     # Apply millisecond precision to UTC
     if rec.utc is not None and rec.millisecond:
-        from datetime import timedelta
         rec.utc = rec.utc + timedelta(milliseconds=rec.millisecond)
 
     return rec, pos
@@ -263,8 +293,19 @@ def parse_log(raw: bytes) -> list[GPSRecord]:
         raw: Raw bytes downloaded from the device (or loaded from a .bin file).
 
     Returns:
-        List of parsed GPS records, in the order they appear in the log.
+        GPS records with a position fix, in chronological order. Sorting is needed
+        because the flash is a ring buffer: after a wrap, the newest sectors
+        precede the oldest ones.
+
+    Raises:
+        UnsupportedLogError: The log was written by a Holux device.
     """
+    if HOLUX_MARKER in raw:
+        raise UnsupportedLogError(
+            "Holux logs (GR-241, M-241, GR-245) use a different record layout "
+            "and are not supported."
+        )
+
     records: list[GPSRecord] = []
     fmt_reg: int = 0
     total = len(raw)
@@ -322,5 +363,13 @@ def parse_log(raw: bytes) -> list[GPSRecord]:
 
         sector_start += SECTOR_SIZE
 
-    log.info("Parsed %d valid GPS records.", len(records))
-    return records
+    records.sort(key=lambda rec: rec.utc)
+    for number, rec in enumerate(records, start=1):
+        rec.number = number
+
+    fixes = [rec for rec in records if rec.has_fix]
+    log.info(
+        "Parsed %d GPS records, dropped %d without a fix.",
+        len(fixes), len(records) - len(fixes),
+    )
+    return fixes

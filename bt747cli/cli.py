@@ -165,6 +165,14 @@ def _download(port: str, baud: int, timeout: float | None) -> bytes:
         raise click.ClickException(str(exc)) from exc
 
 
+def _parse(raw: bytes) -> list[GPSRecord]:
+    """Parse the log, turning an unsupported format into a CLI error."""
+    try:
+        return parse_log(raw)
+    except Bt747Error as exc:
+        raise click.ClickException(str(exc)) from exc
+
+
 def _progress_echo(n: int) -> None:
     click.echo(f"\rReceived {n:,} bytes …", nl=False, err=True)
 
@@ -234,7 +242,7 @@ def cmd_export(ctx, input_file: str, output: str, date_from, date_to, split_days
     raw = Path(input_file).read_bytes()
     click.echo(f"Parsing {len(raw):,} bytes from {input_file} …")
 
-    records = parse_log(raw)
+    records = _parse(raw)
     click.echo(f"  Found {len(records):,} GPS records.")
 
     _do_export(records, output, date_from, date_to, track_name, split_days)
@@ -274,7 +282,7 @@ def cmd_run(ctx, port: str, baud: int, output: str, save_bin, date_from, date_to
         click.echo(f"Saved raw binary → {save_bin}")
 
     click.echo(f"Parsing {len(raw):,} bytes …")
-    records = parse_log(raw)
+    records = _parse(raw)
     click.echo(f"  Found {len(records):,} GPS records.")
 
     _do_export(records, output, date_from, date_to, track_name, split_days)
