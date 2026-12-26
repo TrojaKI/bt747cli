@@ -255,4 +255,9 @@ bt747cli/
 
 ## License
 
-GPL-2.0 – same as the original BT747 project.
+GPL-3.0-only, see [LICENSE](LICENSE).
+
+The protocol, parser and GPX export are derived from the original
+[BT747](https://www.bt747.org/) application, (c) 2007 Mario De Weerd, whose source code
+refers to the GNU General Public License Version 3. The geoid calculation originates from
+the GPSD project and is under a BSD license; see the notice in `bt747cli/geoid.py`.
