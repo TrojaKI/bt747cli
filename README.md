@@ -31,7 +31,6 @@ their logs are rejected with an error message.
 Python dependencies (installed automatically):
 - `pyserial` – serial communication
 - `click` – CLI framework
-- `gpxpy` – GPX generation
 
 ---
 
@@ -130,7 +129,11 @@ Options:
 | `--from` | *(none)* | Start datetime, inclusive (UTC) |
 | `--to` | *(none)* | End datetime, inclusive (UTC) |
 | `--split-days` | off | Write one GPX file per UTC day |
-| `--track-name` | `bt747cli track` | Track name in GPX (ignored for `--split-days`, which uses the date) |
+| `--track-name` | `#<number># <start time>` | Track name in GPX |
+
+The output is GPX 1.0 in the layout of the original BT747 application, including course,
+speed (m/s), geoid height and fix type. `<ele>` is the height above mean sea level: the
+height logged by the device minus the geoid separation. Points without a fix are dropped.
 
 Date format: `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SS` (always interpreted as UTC).
 
@@ -203,7 +206,7 @@ The resulting `.gpx` files can be opened in QGIS, gpx.studio, OsmAnd, or any oth
 
 ```bash
 source venv/bin/activate
-pip install pytest gpxpy
+pip install pytest
 pytest tests/ -v
 ```
 
@@ -219,7 +222,9 @@ bt747cli/
 ├── protocol.py     # PMTK182 download protocol, flash size detection
 ├── parser.py       # Binary flash-log parser → GPSRecord dataclasses
 ├── filter.py       # Time-range filter
-├── gpx.py          # GPX 1.1 export (gpxpy or built-in XML fallback)
+├── geoid.py        # Geoid separation (ellipsoid height → sea level)
+├── gpx.py          # GPX 1.0 export in BT747 layout
+├── errors.py       # Exception hierarchy
 └── cli.py          # Click-based CLI entry point
 ```
 

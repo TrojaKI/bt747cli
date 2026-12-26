@@ -111,7 +111,7 @@ def _do_export(
     output: str,
     date_from: datetime | None,
     date_to: datetime | None,
-    track_name: str,
+    track_name: str | None,
     split_days: bool,
 ) -> None:
     """Apply filter, split if requested, and write GPX file(s)."""
@@ -129,8 +129,7 @@ def _do_export(
             return
         for day, day_records in groups.items():
             gpx_path = _gpx_path_for_day(output, day)
-            name = track_name if track_name != "bt747cli track" else day
-            gpx_str = records_to_gpx(day_records, track_name=name)
+            gpx_str = records_to_gpx(day_records, track_name=track_name)
             gpx_path.write_text(gpx_str, encoding="utf-8")
             click.echo(f"  {day}: {len(day_records):>5,} records → {gpx_path}")
     else:
@@ -226,9 +225,9 @@ def cmd_download(ctx, port: str, baud: int, output: str, timeout: float | None) 
 @click.option("--from", "date_from", default=None, callback=_parse_date, expose_value=True, is_eager=True, help="Start date/time (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS, UTC).")
 @click.option("--to", "date_to", default=None, callback=_parse_date_end, expose_value=True, is_eager=True, help="End date/time (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SS, UTC).")
 @click.option("--split-days", is_flag=True, default=False, help="Write one GPX file per day.")
-@click.option("--track-name", default="bt747cli track", show_default=True, help="Track name in GPX (ignored when --split-days uses date as name).")
+@click.option("--track-name", default=None, help="Track name in GPX (default: number and start time of the first record).")
 @click.pass_context
-def cmd_export(ctx, input_file: str, output: str, date_from, date_to, split_days: bool, track_name: str) -> None:
+def cmd_export(ctx, input_file: str, output: str, date_from, date_to, split_days: bool, track_name: str | None) -> None:
     """Parse a binary log file and export to GPX.
 
     With --split-days, one GPX file is written per UTC day.
@@ -261,9 +260,9 @@ def cmd_export(ctx, input_file: str, output: str, date_from, date_to, split_days
 @click.option("--to", "date_to", default=None, callback=_parse_date_end, expose_value=True, is_eager=True, help="End date/time filter (UTC).")
 @click.option("--split-days", is_flag=True, default=False, help="Write one GPX file per day.")
 @click.option("--timeout", type=float, default=None, help="Overall limit for the log data transfer in seconds (default: unlimited).")
-@click.option("--track-name", default="bt747cli track", show_default=True, help="Track name in GPX.")
+@click.option("--track-name", default=None, help="Track name in GPX (default: number and start time of the first record).")
 @click.pass_context
-def cmd_run(ctx, port: str, baud: int, output: str, save_bin, date_from, date_to, split_days: bool, timeout: float | None, track_name: str) -> None:
+def cmd_run(ctx, port: str, baud: int, output: str, save_bin, date_from, date_to, split_days: bool, timeout: float | None, track_name: str | None) -> None:
     """Download log from device and export directly to GPX."""
     _prepare_output(output, split_days)
     if save_bin:
