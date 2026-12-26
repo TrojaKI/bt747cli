@@ -211,5 +211,6 @@ bt747cli.egg-info
 log
 raw.bin
 tracks
+tracks.old/
 venv
 *.bin
